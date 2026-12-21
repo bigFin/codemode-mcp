@@ -1,0 +1,43 @@
+{
+  "name": "codemode-mcp",
+  "version": "0.1.0",
+  "description": "Portable Code Mode MCP gateway powered by @opencode/codemode",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bigFin/codemode-mcp.git"
+  },
+  "bin": {
+    "codemode-mcp": "./dist/cli.js",
+    "agy-codemode-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "bun build src/cli.ts --outdir dist --target node --format esm --minify && bun build src/index.ts --outdir dist --target node --format esm --minify && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "start": "bun run src/cli.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@opencode/codemode": "^2.6.6",
+    "acorn": "8.15.0",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
