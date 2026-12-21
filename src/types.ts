@@ -67,7 +67,20 @@ export type GatewayConfig = {
   readonly fs: FsReadOnlyConfig;
   readonly fetch: FetchExtensionConfig;
   readonly catalog: CatalogConfig;
+  readonly disableIfEnv: readonly string[];
 };
+
+export type ToolCallTrace = {
+  readonly name: string;
+  readonly status: "ok" | "error" | "denied" | "interrupted";
+  readonly durationMs: number;
+  readonly reason?: string;
+};
+
+export const DEFAULT_DISABLE_IF_ENV: readonly string[] = [
+  "CODEMODE_MCP_DISABLED",
+  "OPENCODE_ACP_CODEMODE_BRIDGE",
+];
 
 export type DiscoveredMcpTool = {
   readonly server: string;

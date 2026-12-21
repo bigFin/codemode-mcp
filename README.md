@@ -9,6 +9,7 @@ A portable stdio MCP gateway that brings OpenCode-style programmatic tool callin
 - **Inner-call guardrails:** Client-side hooks only see the outer `execute` call. `codemode-mcp` enforces per-server allowlists/denylists, optional read-only mode, `timeoutMs`, `maxToolCalls`, and `maxOutputBytes` inside `@opencode/codemode`'s `hooks.tool.before` before any downstream MCP server is touched.
 - **Opt-in read-only workspace inspection (`--fs-readonly`):** Exposes `tools.fs.glob`, `tools.fs.grep`, and `tools.fs.read` with strict root-jail + `realpath` symlink checks and a default `.env` secret denylist (`.env.example` allowed). Never exposes writes or shell commands.
 - **Opt-in gated `fetch()` (`--fetch-allow <host>`):** Off by default. When enabled, requires explicit host allowlists, defaults to `GET`/`HEAD`, blocks private/loopback/Tailscale/metadata IPs after DNS resolution and across redirects, and caps per-run requests, timeouts, and response bytes.
+- **ACP visibility & coexistence:** Emits MCP `notifications/progress` per inner call (e.g. `[1] insights.list_devices ok 140ms`) when `_meta.progressToken` is present, returns structured inner `toolCalls` (`{ name, status, durationMs }`), and exposes zero tools when `CODEMODE_MCP_DISABLED=1`, `OPENCODE_ACP_CODEMODE_BRIDGE=1`, or a custom `--disable-if-env <VAR>` variable is set so host ACP bridges never see a duplicate `execute` tool.
 
 ## Quick start
 

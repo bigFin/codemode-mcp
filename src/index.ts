@@ -2,6 +2,7 @@ export {
   expandEnvTemplates,
   extractMcpServers,
   extractOpencodeServers,
+  getDisabledByEnvReason,
   loadGatewayConfig,
   parseCliArgs,
   parseJsonc,
@@ -23,6 +24,8 @@ export {
   analyzeRequiredServers,
   CodeModeGateway,
   type BeforeToolCallHook,
+  type ExecuteCallOptions,
+  type ExecuteProgressEvent,
   type GatewayOptions,
 } from "./runtime.js";
 export { createMcpGatewayServer, formatExecuteResponse, runStdioServer } from "./server.js";

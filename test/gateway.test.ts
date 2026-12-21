@@ -13,6 +13,7 @@ import {
   analyzeRequiredServers,
   CodeModeGateway,
   DEFAULT_CATALOG_CONFIG,
+  DEFAULT_DISABLE_IF_ENV,
   DEFAULT_FETCH_CONFIG,
   DEFAULT_FS_CONFIG,
   DEFAULT_LIMITS,
@@ -40,6 +41,7 @@ function makeMockConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
     fs: { ...DEFAULT_FS_CONFIG },
     fetch: { ...DEFAULT_FETCH_CONFIG },
     catalog: { ...DEFAULT_CATALOG_CONFIG },
+    disableIfEnv: [...DEFAULT_DISABLE_IF_ENV],
     ...overrides,
   };
 }
@@ -674,28 +676,66 @@ describe("Built dist/cli.js stdio MCP end-to-end", () => {
       expect(listed.tools.map((t) => t.name)).toEqual(["execute"]);
       expect(listed.tools[0]?.description).toContain("mock");
 
-      const callRes = await client.callTool({
-        name: "execute",
-        arguments: {
-          code: `
-            const found = search({ namespace: "mock" });
-            const list = await tools.mock.list_items({ status: "paused" });
-            const detail = await tools.mock.get_item({ id: list[0].id });
-            return { toolCount: found.items.length, detail };
-          `,
+      const progressEvents: Array<{ progress: number; message?: string }> = [];
+
+      const callRes = await client.callTool(
+        {
+          name: "execute",
+          arguments: {
+            code: `
+              const found = search({ namespace: "mock" });
+              const list = await tools.mock.list_items({ status: "paused" });
+              const detail = await tools.mock.get_item({ id: list[0].id });
+              return { toolCount: found.items.length, detail };
+            `,
+          },
         },
-      });
+        undefined,
+        {
+          onprogress: (p) => {
+            progressEvents.push({ progress: p.progress, message: p.message });
+          },
+        },
+      );
 
       expect(callRes.isError).not.toBe(true);
       const structured = callRes.structuredContent as {
         ok: boolean;
         value: { toolCount: number; detail: { id: string; name: string; status: string; priority: number } };
+        toolCalls: Array<{ name: string; status: string; durationMs: number }>;
       };
       expect(structured.ok).toBe(true);
       expect(structured.value).toEqual({
         toolCount: 4, // delete_item excluded by disabledTools
         detail: { id: "item-2", name: "Beta", status: "paused", priority: 2 },
       });
+      expect(structured.toolCalls.map((c) => c.name)).toEqual(["search", "mock.list_items", "mock.get_item"]);
+      expect(structured.toolCalls.every((c) => c.status === "ok" && typeof c.durationMs === "number")).toBe(true);
+      expect(progressEvents.length).toBe(3);
+      expect(progressEvents[1]?.message).toMatch(/^\[2\] mock\.list_items ok \d+ms$/);
+      expect(progressEvents[2]?.message).toMatch(/^\[3\] mock\.get_item ok \d+ms$/);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("coexistence opt-out env var exposes 0 tools to avoid duplicate execute in ACP bridges", async () => {
+    const cfgPath = path.join(tempDir, "e2e-disabled-config.json");
+    await writeFile(cfgPath, JSON.stringify({ servers: {} }));
+
+    const transport = new StdioClientTransport({
+      command: "node",
+      args: [DIST_CLI, "--config", cfgPath, "--disable-if-env", "MY_CUSTOM_ACP_BRIDGE"],
+      env: { ...process.env, MY_CUSTOM_ACP_BRIDGE: "1" } as Record<string, string>,
+      stderr: "pipe",
+    });
+
+    const client = new Client({ name: "e2e-disabled-client", version: "0.1.0" }, { capabilities: {} });
+
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools).toEqual([]);
     } finally {
       await client.close();
     }

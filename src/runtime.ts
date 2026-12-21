@@ -11,7 +11,7 @@ import { createGatedFetchExtension, type DnsResolver } from "./fetch-extension.j
 import { createFsNamespace } from "./fs-tools.js";
 import { McpClientManager } from "./mcp-client.js";
 import { PolicyEngine, type PolicyDecision } from "./policy.js";
-import type { DiscoveredMcpTool, GatewayConfig, ToolCallAuditEvent } from "./types.js";
+import type { DiscoveredMcpTool, GatewayConfig, ToolCallAuditEvent, ToolCallTrace } from "./types.js";
 
 export type BeforeToolCallHook = (call: {
   readonly path: string;
@@ -28,6 +28,18 @@ export type GatewayOptions = {
   readonly fetchDnsResolver?: DnsResolver;
   readonly fetchImpl?: typeof globalThis.fetch;
   readonly getDynamicRoots?: () => readonly string[];
+};
+
+export type ExecuteProgressEvent = {
+  readonly index: number;
+  readonly tool: string;
+  readonly status: ToolCallTrace["status"];
+  readonly durationMs: number;
+  readonly message: string;
+};
+
+export type ExecuteCallOptions = {
+  readonly onProgress?: (event: ExecuteProgressEvent) => void;
 };
 
 type AstNode = {
@@ -308,8 +320,12 @@ export class CodeModeGateway {
     return tree;
   }
 
-  async execute(code: string): Promise<{
+  async execute(
+    code: string,
+    callOptions: ExecuteCallOptions = {},
+  ): Promise<{
     result: CodeMode.Result;
+    trace: ToolCallTrace[];
     connectionErrors: Record<string, string>;
   }> {
     if (!this.warmedUp) {
@@ -326,6 +342,25 @@ export class CodeModeGateway {
     const availableServers = this.clients.serverNames().filter((name) => this.clients.isConnected(name));
     const toolsTree = this.buildToolsTree(availableServers);
     const callStartTimes = new Map<string, number>();
+    const trace: ToolCallTrace[] = [];
+
+    const emitProgress = (entry: ToolCallTrace) => {
+      trace.push(entry);
+      if (callOptions.onProgress) {
+        const index = trace.length;
+        const message =
+          entry.status === "denied"
+            ? `[${index}] ${entry.name} denied${entry.reason ? ` (${entry.reason})` : ""}`
+            : `[${index}] ${entry.name} ${entry.status} ${entry.durationMs}ms`;
+        callOptions.onProgress({
+          index,
+          tool: entry.name,
+          status: entry.status,
+          durationMs: entry.durationMs,
+          message,
+        });
+      }
+    };
 
     const runtime = CodeMode.make({
       tools: toolsTree,
@@ -352,6 +387,12 @@ export class CodeModeGateway {
                   allowed: false,
                   reason: staticDecision.reason,
                 });
+                emitProgress({
+                  name: call.name,
+                  status: "denied",
+                  durationMs: 0,
+                  reason: staticDecision.reason,
+                });
                 throw toolError(staticDecision.reason);
               }
 
@@ -371,6 +412,12 @@ export class CodeModeGateway {
                     allowed: false,
                     reason: hookDecision.reason,
                   });
+                  emitProgress({
+                    name: call.name,
+                    status: "denied",
+                    durationMs: 0,
+                    reason: hookDecision.reason,
+                  });
                   throw toolError(hookDecision.reason);
                 }
               }
@@ -383,6 +430,7 @@ export class CodeModeGateway {
           Effect.sync(() => {
             const started = callStartTimes.get(call.key);
             callStartTimes.delete(call.key);
+            const durationMs = started !== undefined ? Date.now() - started : 0;
             const dot = call.name.indexOf(".");
             const server = dot === -1 ? "" : call.name.slice(0, dot);
             const toolName = dot === -1 ? call.name : call.name.slice(dot + 1);
@@ -391,9 +439,16 @@ export class CodeModeGateway {
               server,
               name: toolName,
               allowed: true,
-              durationMs: started !== undefined ? Date.now() - started : undefined,
+              durationMs,
               status: callResult.status,
             });
+            const status: ToolCallTrace["status"] =
+              callResult.status === "success"
+                ? "ok"
+                : callResult.status === "interrupted"
+                  ? "interrupted"
+                  : "error";
+            emitProgress({ name: call.name, status, durationMs });
           }),
         "extension.before": (call) =>
           Effect.sync(() => {
@@ -421,10 +476,11 @@ export class CodeModeGateway {
             error: { kind: "ExecutionFailure", message: "Program suspended unexpectedly." },
             toolCalls: [],
           },
+          trace,
           connectionErrors: failed,
         };
       }
-      return { result: outcome, connectionErrors: failed };
+      return { result: outcome, trace, connectionErrors: failed };
     } finally {
       this.extensionRequestCounts.delete(runId);
     }

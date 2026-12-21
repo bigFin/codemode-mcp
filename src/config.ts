@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_CATALOG_CONFIG,
+  DEFAULT_DISABLE_IF_ENV,
   DEFAULT_FETCH_CONFIG,
   DEFAULT_FS_CONFIG,
   DEFAULT_LIMITS,
@@ -26,6 +27,7 @@ export type CliOptions = {
   maxOutputBytes?: number;
   includeServers: string[];
   excludeServers: string[];
+  disableIfEnv: string[];
   help?: boolean;
   version?: boolean;
 };
@@ -363,6 +365,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     fetchAllowLocalhost: [],
     includeServers: [],
     excludeServers: [],
+    disableIfEnv: [],
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -427,6 +430,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case "--exclude-server":
         opts.excludeServers.push(next());
         break;
+      case "--disable-if-env":
+        opts.disableIfEnv.push(next());
+        break;
       default:
         throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -445,6 +451,7 @@ export async function loadGatewayConfig(
   let fsConfig: FsReadOnlyConfig = { ...DEFAULT_FS_CONFIG };
   let fetchConfig: FetchExtensionConfig = { ...DEFAULT_FETCH_CONFIG };
   let catalogConfig = { ...DEFAULT_CATALOG_CONFIG };
+  let disableIfEnv: string[] = [...DEFAULT_DISABLE_IF_ENV];
 
   // 1. Load explicit imported configs first
   if (options.fromOpencodePath) {
@@ -501,6 +508,11 @@ export async function loadGatewayConfig(
 
     if (typeof raw.readOnly === "boolean") {
       readOnly = raw.readOnly;
+    }
+
+    if (Array.isArray(raw.disableIfEnv)) {
+      const configured = stringArray(raw.disableIfEnv) ?? [];
+      disableIfEnv = [...new Set([...disableIfEnv, ...configured])];
     }
 
     if (isRecord(raw.limits)) {
@@ -575,6 +587,10 @@ export async function loadGatewayConfig(
     };
   }
 
+  if (options.disableIfEnv && options.disableIfEnv.length > 0) {
+    disableIfEnv = [...new Set([...disableIfEnv, ...options.disableIfEnv])];
+  }
+
   // Filter servers by --server / --exclude-server
   const include = new Set(options.includeServers ?? []);
   const exclude = new Set(options.excludeServers ?? []);
@@ -614,5 +630,21 @@ export async function loadGatewayConfig(
     fs: fsConfig,
     fetch: fetchConfig,
     catalog: catalogConfig,
+    disableIfEnv,
   };
+}
+
+export function getDisabledByEnvReason(
+  disableIfEnv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  for (const name of disableIfEnv) {
+    const raw = env[name];
+    if (raw === undefined) continue;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no") {
+      return `Disabled by environment variable ${name}=${raw}`;
+    }
+  }
+  return undefined;
 }

@@ -22,6 +22,7 @@ Guardrails & limits:
       --max-tool-calls <n>       Maximum inner tool calls per execute run (default: 50)
       --max-output-bytes <n>     Maximum retained UTF-8 output bytes (default: 262144)
       --eager                    Connect and discover all downstream MCP servers at startup
+      --disable-if-env <VAR>     Expose 0 tools when env var is truthy (repeatable; defaults include CODEMODE_MCP_DISABLED, OPENCODE_ACP_CODEMODE_BRIDGE)
 
 Optional sandbox capabilities (all disabled by default):
       --fs-readonly              Expose read-only tools.fs.{read,glob,grep} with root jail + .env denylist

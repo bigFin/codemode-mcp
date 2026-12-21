@@ -6,6 +6,7 @@ import {
   ListToolsRequestSchema,
   RootsListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { getDisabledByEnvReason } from "./config.js";
 import { CodeModeGateway, type GatewayOptions } from "./runtime.js";
 import type { GatewayConfig } from "./types.js";
 
@@ -19,8 +20,16 @@ export function formatExecuteResponse(
   structuredContent: Record<string, unknown>;
   isError: boolean;
 } {
-  const { result, connectionErrors } = execution;
+  const { result, trace, connectionErrors } = execution;
   const hasConnectionErrors = Object.keys(connectionErrors).length > 0;
+  const toolCalls =
+    trace.length > 0
+      ? trace
+      : result.toolCalls.map((call) => ({
+          name: call.name,
+          status: "ok" as const,
+          durationMs: 0,
+        }));
 
   const payload: Record<string, unknown> = result.ok
     ? {
@@ -29,7 +38,7 @@ export function formatExecuteResponse(
         ...(result.logs && result.logs.length > 0 ? { logs: result.logs } : {}),
         ...(result.warnings && result.warnings.length > 0 ? { warnings: result.warnings } : {}),
         ...(result.truncated ? { truncated: true } : {}),
-        toolCalls: result.toolCalls,
+        toolCalls,
         ...(hasConnectionErrors ? { connectionErrors } : {}),
       }
     : {
@@ -37,7 +46,7 @@ export function formatExecuteResponse(
         error: result.error,
         ...(result.logs && result.logs.length > 0 ? { logs: result.logs } : {}),
         ...(result.truncated ? { truncated: true } : {}),
-        toolCalls: result.toolCalls,
+        toolCalls,
         ...(hasConnectionErrors ? { connectionErrors } : {}),
       };
 
@@ -50,12 +59,13 @@ export function formatExecuteResponse(
 
 export function createMcpGatewayServer(
   config: GatewayConfig,
-  options: GatewayOptions = {},
+  options: GatewayOptions & { readonly env?: NodeJS.ProcessEnv } = {},
 ): {
   server: Server;
   gateway: CodeModeGateway;
 } {
   const gateway = new CodeModeGateway(config, options);
+  const env = options.env ?? process.env;
 
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -96,27 +106,43 @@ export function createMcpGatewayServer(
     await refreshClientRoots();
   });
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: "execute",
-        description: gateway.buildExecuteToolDescription(),
-        inputSchema: {
-          type: "object",
-          properties: {
-            code: {
-              type: "string",
-              description: "Plain JavaScript program to execute in the confined Code Mode runtime.",
-            },
-          },
-          required: ["code"],
-          additionalProperties: false,
-        },
-      },
-    ],
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const disabledReason = getDisabledByEnvReason(config.disableIfEnv, env);
+    if (disabledReason) {
+      options.onDiagnostic?.(`[codemode-mcp] ${disabledReason}; exposing 0 tools to avoid duplicate execute.`);
+      return { tools: [] };
+    }
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    return {
+      tools: [
+        {
+          name: "execute",
+          description: gateway.buildExecuteToolDescription(),
+          inputSchema: {
+            type: "object",
+            properties: {
+              code: {
+                type: "string",
+                description: "Plain JavaScript program to execute in the confined Code Mode runtime.",
+              },
+            },
+            required: ["code"],
+            additionalProperties: false,
+          },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const disabledReason = getDisabledByEnvReason(config.disableIfEnv, env);
+    if (disabledReason) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `codemode-mcp is inactive: ${disabledReason}.` }],
+      };
+    }
+
     if (request.params.name !== "execute") {
       return {
         isError: true,
@@ -133,7 +159,34 @@ export function createMcpGatewayServer(
       };
     }
 
-    const execution = await gateway.execute(code);
+    const progressToken = request.params._meta?.progressToken;
+    const pendingNotifications: Promise<unknown>[] = [];
+
+    const execution = await gateway.execute(code, {
+      onProgress:
+        progressToken !== undefined
+          ? (event) => {
+              const p = extra
+                .sendNotification({
+                  method: "notifications/progress",
+                  params: {
+                    progressToken,
+                    progress: event.index,
+                    message: event.message,
+                  },
+                })
+                .catch(() => {
+                  // Never fail script execution if the client drops a progress notification.
+                });
+              pendingNotifications.push(p);
+            }
+          : undefined,
+    });
+
+    if (pendingNotifications.length > 0) {
+      await Promise.allSettled(pendingNotifications);
+    }
+
     return formatExecuteResponse(execution);
   });
 
@@ -146,7 +199,10 @@ export async function runStdioServer(config: GatewayConfig, options: GatewayOpti
     ...options,
   });
 
-  await gateway.warmup();
+  const disabledReason = getDisabledByEnvReason(config.disableIfEnv);
+  if (!disabledReason) {
+    await gateway.warmup();
+  }
 
   const transport = new StdioServerTransport();
   let shuttingDown = false;
