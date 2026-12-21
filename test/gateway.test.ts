@@ -460,6 +460,72 @@ describe("Opt-in read-only fs tools", () => {
       await gateway.close();
     }
   });
+
+  test("fs.glob prunes literal prefix and skips heavy dirs, fs.read slices oversized files, and execute description inlines fs signatures", async () => {
+    const perfWs = path.join(tempDir, "ws-perf");
+    await mkdir(path.join(perfWs, "infra", "nixos", "kitu", "gemini"), { recursive: true });
+    await mkdir(path.join(perfWs, ".terraform", "providers"), { recursive: true });
+    await mkdir(path.join(perfWs, "target", "debug"), { recursive: true });
+
+    await writeFile(path.join(perfWs, "infra", "nixos", "kitu", "gemini", "hooks.json"), '{"ok":true}\n');
+    await writeFile(path.join(perfWs, ".terraform", "providers", "huge.json"), '{"ignored":true}\n');
+    await writeFile(path.join(perfWs, "target", "debug", "artifact.json"), '{"ignored":true}\n');
+
+    // Create a file larger than maxFileBytes (512 bytes) to verify offset/limit slicing
+    const bigLines = Array.from({ length: 100 }, (_, i) => `line-${String(i + 1).padStart(3, "0")}-${"x".repeat(20)}`);
+    await writeFile(path.join(perfWs, "large.log"), bigLines.join("\n") + "\n");
+
+    const gateway = new CodeModeGateway(
+      makeMockConfig({
+        servers: {},
+        fs: { ...DEFAULT_FS_CONFIG, enabled: true, roots: [perfWs], maxFileBytes: 512 },
+      }),
+    );
+
+    try {
+      const desc = gateway.buildExecuteToolDescription();
+      expect(desc).toContain("tools.fs.glob");
+      expect(desc).toContain("tools.fs.grep");
+      expect(desc).toContain("tools.fs.read");
+
+      const res = await gateway.execute(`
+        const prefixed = await tools.fs.glob({ pattern: "infra/nixos/kitu/gemini/*.json" });
+        const byPath = await tools.fs.glob({ pattern: "*.json", path: "infra/nixos/kitu/gemini" });
+        const allJson = await tools.fs.glob({ pattern: "**/*.json" });
+        const slice = await tools.fs.read({ path: "large.log", offset: 10, limit: 3 });
+        return {
+          prefixed: prefixed.files,
+          byPath: byPath.files,
+          allJson: allJson.files,
+          slice,
+        };
+      `);
+
+      expect(res.result.ok).toBe(true);
+      if (!res.result.ok) throw new Error(res.result.error.message);
+
+      const val = res.result.value as {
+        prefixed: string[];
+        byPath: string[];
+        allJson: string[];
+        slice: { content: string; startLine: number; endLine: number; truncated: boolean };
+      };
+      expect(val.prefixed).toEqual(["infra/nixos/kitu/gemini/hooks.json"]);
+      expect(val.byPath).toEqual(["infra/nixos/kitu/gemini/hooks.json"]);
+      expect(val.allJson).toEqual(["infra/nixos/kitu/gemini/hooks.json"]);
+      expect(val.slice.startLine).toBe(10);
+      expect(val.slice.endLine).toBe(12);
+      expect(val.slice.truncated).toBe(true);
+      expect(val.slice.content.split("\n")[0]).toStartWith("line-010-");
+      expect(val.slice.content.split("\n")[2]).toStartWith("line-012-");
+
+      // Reading the full oversized file without offset/limit still fails cleanly
+      const fullBig = await gateway.execute(`return await tools.fs.read({ path: "large.log" });`);
+      expect(fullBig.result.ok).toBe(false);
+    } finally {
+      await gateway.close();
+    }
+  });
 });
 
 describe("Opt-in gated fetch extension", () => {

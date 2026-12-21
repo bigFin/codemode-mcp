@@ -17,7 +17,7 @@ export {
   validateFetchTarget,
   type DnsResolver,
 } from "./fetch-extension.js";
-export { createFsNamespace, isSecretOrDeniedPath, matchPathGlob } from "./fs-tools.js";
+export { analyzeGlobPattern, createFsNamespace, isSecretOrDeniedPath, matchPathGlob } from "./fs-tools.js";
 export { formatMcpCallResult, McpClientManager } from "./mcp-client.js";
 export { globToRegExp, matchesAnyPattern, PolicyEngine, type PolicyDecision } from "./policy.js";
 export {

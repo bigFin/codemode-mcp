@@ -1,12 +1,33 @@
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { Namespace, Tool, toolError } from "@opencode/codemode";
 import { Effect } from "effect";
 import { globToRegExp } from "./policy.js";
 import type { FsReadOnlyConfig } from "./types.js";
 
-const DEFAULT_SKIP_DIRS = new Set([".git", "node_modules"]);
+const DEFAULT_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".terraform",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".next",
+  "dist",
+  ".direnv",
+  ".cache",
+  ".devenv",
+  ".turbo",
+  ".ruff_cache",
+  ".mypy_cache",
+  ".pytest_cache",
+]);
+
 const ALLOWED_ENV_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+const GREP_CONCURRENCY = 12;
+const READ_CHUNK_BYTES = 64 * 1024;
 
 function toPosixPath(value: string): string {
   return value.split(path.sep).join("/");
@@ -49,6 +70,40 @@ export function matchPathGlob(relPath: string, pattern: string): boolean {
   }
   regexStr += "$";
   return new RegExp(regexStr).test(normalizedPath);
+}
+
+/**
+ * Extracts a literal leading directory prefix and optional max traversal depth from a glob pattern.
+ * Example: `"infra/nixos/dotfiles/kitu/gemini/*.json"` -> `{ prefix: "infra/nixos/dotfiles/kitu/gemini", maxDepth: 0, exact: false }`.
+ */
+export function analyzeGlobPattern(pattern: string): {
+  readonly prefix: string;
+  readonly maxDepth: number | undefined;
+  readonly exact: boolean;
+} {
+  const normalized = toPosixPath(pattern).replace(/^\.\//, "").replace(/^\/+/, "");
+  if (!normalized) return { prefix: "", maxDepth: undefined, exact: false };
+
+  const hasGlobMeta = (seg: string) => /[*?[\]{}]/.test(seg);
+  const segments = normalized.split("/").filter((s) => s.length > 0 && s !== ".");
+
+  const firstWild = segments.findIndex(hasGlobMeta);
+  if (firstWild === -1) {
+    return {
+      prefix: segments.join("/"),
+      maxDepth: 0,
+      exact: true,
+    };
+  }
+
+  const prefix = segments.slice(0, firstWild).join("/");
+  const remainder = segments.slice(firstWild);
+  const hasDoubleStar = remainder.some((seg) => seg.includes("**"));
+  // If pattern has no slash at all (e.g. "*.ts"), matchPathGlob matches basename at any depth.
+  const isBareBasenameGlob = firstWild === 0 && segments.length === 1;
+  const maxDepth = hasDoubleStar || isBareBasenameGlob ? undefined : remainder.length - 1;
+
+  return { prefix, maxDepth, exact: false };
 }
 
 /**
@@ -155,18 +210,30 @@ async function resolveJailedPath(
   );
 }
 
+type WalkOptions = {
+  readonly includeIgnoredDirs?: boolean;
+  readonly maxDepth?: number;
+};
+
+/**
+ * Walks a realpath-verified directory inside `rootReal`.
+ * Only calls `realpath()` + `stat()` on symlinks — regular entries rely on `Dirent` types
+ * since `currentDir` is already a canonical realpath inside `rootReal`.
+ */
 async function walkRoot(
   startReal: string,
   rootReal: string,
   config: FsReadOnlyConfig,
   onFile: (entry: { realPath: string; relPath: string }) => Promise<boolean> | boolean,
-  includeHiddenSkipDirs: boolean,
+  options: WalkOptions = {},
 ): Promise<void> {
+  const includeIgnored = options.includeIgnoredDirs ?? false;
+  const maxDepth = options.maxDepth;
   const visitedDirs = new Set<string>();
-  const queue: string[] = [startReal];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: startReal, depth: 0 }];
 
   while (queue.length > 0) {
-    const currentDir = queue.shift()!;
+    const { dir: currentDir, depth } = queue.shift()!;
     if (visitedDirs.has(currentDir)) continue;
     visitedDirs.add(currentDir);
 
@@ -183,44 +250,56 @@ async function walkRoot(
       const fullPath = path.join(currentDir, entry.name);
       const relPreliminary = toPosixPath(path.relative(rootReal, fullPath));
 
-      if (!includeHiddenSkipDirs && entry.isDirectory() && DEFAULT_SKIP_DIRS.has(entry.name)) {
-        continue;
-      }
-
       if (isSecretOrDeniedPath(relPreliminary, config)) {
         continue;
       }
 
-      let realTarget: string;
-      try {
-        realTarget = await realpath(fullPath);
-      } catch {
-        continue;
-      }
-
-      if (!isInsideRoot(realTarget, rootReal)) {
-        continue;
-      }
-
-      const relReal = toPosixPath(path.relative(rootReal, realTarget));
-      if (isSecretOrDeniedPath(relReal, config)) {
-        continue;
-      }
-
-      let targetStat;
-      try {
-        targetStat = await stat(realTarget);
-      } catch {
-        continue;
-      }
-
-      if (targetStat.isDirectory()) {
-        if (!includeHiddenSkipDirs && DEFAULT_SKIP_DIRS.has(path.basename(realTarget))) {
+      if (entry.isSymbolicLink()) {
+        let realTarget: string;
+        try {
+          realTarget = await realpath(fullPath);
+        } catch {
           continue;
         }
-        queue.push(realTarget);
-      } else if (targetStat.isFile()) {
-        const keepGoing = await onFile({ realPath: realTarget, relPath: relReal });
+        if (!isInsideRoot(realTarget, rootReal)) {
+          continue;
+        }
+        const relReal = toPosixPath(path.relative(rootReal, realTarget));
+        if (isSecretOrDeniedPath(relReal, config)) {
+          continue;
+        }
+        let targetStat;
+        try {
+          targetStat = await stat(realTarget);
+        } catch {
+          continue;
+        }
+        if (targetStat.isDirectory()) {
+          if (!includeIgnored && DEFAULT_SKIP_DIRS.has(path.basename(realTarget))) {
+            continue;
+          }
+          if (maxDepth === undefined || depth < maxDepth) {
+            queue.push({ dir: realTarget, depth: depth + 1 });
+          }
+        } else if (targetStat.isFile()) {
+          const keepGoing = await onFile({ realPath: realTarget, relPath: relPreliminary });
+          if (!keepGoing) return;
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        if (!includeIgnored && DEFAULT_SKIP_DIRS.has(entry.name)) {
+          continue;
+        }
+        if (maxDepth === undefined || depth < maxDepth) {
+          queue.push({ dir: fullPath, depth: depth + 1 });
+        }
+        continue;
+      }
+
+      if (entry.isFile()) {
+        const keepGoing = await onFile({ realPath: fullPath, relPath: relPreliminary });
         if (!keepGoing) return;
       }
     }
@@ -233,7 +312,9 @@ async function readBoundedTextFile(realPath: string, maxBytes: number): Promise<
     throw new Error(`"${realPath}" is not a regular file.`);
   }
   if (fileStat.size > maxBytes) {
-    throw new Error(`File exceeds maxBytes limit (${fileStat.size} > ${maxBytes} bytes).`);
+    throw new Error(
+      `File exceeds maxBytes limit (${fileStat.size} > ${maxBytes} bytes). Pass offset and limit to read a slice.`,
+    );
   }
 
   const handle = await open(realPath, "r");
@@ -247,7 +328,6 @@ async function readBoundedTextFile(realPath: string, maxBytes: number): Promise<
       offset += bytesRead;
     }
     const slice = buffer.subarray(0, offset);
-    // Reject obvious binary files (NUL byte in first 4 KB)
     const probeLen = Math.min(slice.length, 4096);
     for (let i = 0; i < probeLen; i++) {
       if (slice[i] === 0) {
@@ -260,17 +340,169 @@ async function readBoundedTextFile(realPath: string, maxBytes: number): Promise<
   }
 }
 
+/**
+ * Streams a file in chunks to read a line slice (`offset` / `limit`) without loading or rejecting
+ * large files that exceed `maxBytes` overall. Still caps the returned slice to `maxBytes`.
+ */
+async function readFileSlice(
+  realPath: string,
+  options: { offset?: number; limit?: number; maxBytes: number },
+): Promise<{
+  content: string;
+  startLine: number;
+  endLine: number;
+  truncated: boolean;
+  totalLines?: number;
+}> {
+  const fileStat = await stat(realPath);
+  if (!fileStat.isFile()) {
+    throw new Error(`"${realPath}" is not a regular file.`);
+  }
+
+  const hasSlice = options.offset !== undefined || options.limit !== undefined;
+  if (!hasSlice) {
+    const text = await readBoundedTextFile(realPath, options.maxBytes);
+    const lines = text.split(/\r?\n/);
+    return {
+      content: text,
+      startLine: 1,
+      endLine: lines.length,
+      totalLines: lines.length,
+      truncated: false,
+    };
+  }
+
+  const startLine = Math.max(1, options.offset ?? 1);
+  const targetEndLine = options.limit !== undefined ? startLine + options.limit - 1 : Number.POSITIVE_INFINITY;
+
+  const handle = await open(realPath, "r");
+  try {
+    const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    const collected: string[] = [];
+    let collectedBytes = 0;
+    let fileOffset = 0;
+    let currentLine = 1;
+    let pending = "";
+    let probedBinary = false;
+    let reachedEof = false;
+    let truncated = false;
+
+    const processLine = (rawLine: string): boolean => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      const lineNumber = currentLine;
+      currentLine += 1;
+
+      if (lineNumber < startLine) {
+        return true;
+      }
+      if (lineNumber > targetEndLine) {
+        truncated = true;
+        return false;
+      }
+
+      const lineBytes = Buffer.byteLength(line, "utf8") + (collected.length > 0 ? 1 : 0);
+      if (collectedBytes + lineBytes > options.maxBytes) {
+        if (collected.length === 0) {
+          // Return prefix of a single oversized line rather than empty output
+          const clipped = Buffer.from(line, "utf8").subarray(0, options.maxBytes).toString("utf8");
+          collected.push(clipped);
+          collectedBytes = Buffer.byteLength(clipped, "utf8");
+        }
+        truncated = true;
+        return false;
+      }
+
+      collected.push(line);
+      collectedBytes += lineBytes;
+      return true;
+    };
+
+    let stopEarly = false;
+    while (!stopEarly) {
+      const { bytesRead } = await handle.read(chunkBuf, 0, READ_CHUNK_BYTES, fileOffset);
+      if (bytesRead === 0) {
+        reachedEof = true;
+        break;
+      }
+      fileOffset += bytesRead;
+
+      if (!probedBinary) {
+        probedBinary = true;
+        const probeLen = Math.min(bytesRead, 4096);
+        for (let i = 0; i < probeLen; i++) {
+          if (chunkBuf[i] === 0) {
+            throw new Error("File appears to be binary and cannot be read as UTF-8 text.");
+          }
+        }
+      }
+
+      const text = pending + decoder.write(chunkBuf.subarray(0, bytesRead));
+      let idx = 0;
+      let nl = text.indexOf("\n", idx);
+      while (nl !== -1) {
+        if (!processLine(text.slice(idx, nl))) {
+          stopEarly = true;
+          break;
+        }
+        idx = nl + 1;
+        nl = text.indexOf("\n", idx);
+      }
+      pending = text.slice(idx);
+    }
+
+    if (!stopEarly) {
+      const tail = pending + decoder.end();
+      if (tail.length > 0 || fileStat.size === 0 || currentLine === 1) {
+        processLine(tail);
+      }
+    } else if (!truncated && fileOffset < fileStat.size) {
+      truncated = true;
+    }
+
+    const actualEndLine = collected.length > 0 ? startLine + collected.length - 1 : startLine - 1;
+    const totalLines = reachedEof && !stopEarly ? currentLine - 1 : undefined;
+
+    return {
+      content: collected.join("\n"),
+      startLine,
+      endLine: actualEndLine,
+      truncated,
+      ...(totalLines !== undefined ? { totalLines } : {}),
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      await worker(items[idx]!, idx);
+    }
+  });
+  await Promise.all(runners);
+}
+
 export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => readonly string[]) {
   const readTool = Tool.make({
     description:
-      "Read a UTF-8 text file inside the allowed workspace roots. Enforces root jail, symlink resolution, and secret denylist (.env files).",
+      "Read a UTF-8 text file inside workspace roots (supports offset/limit slicing on large files; root-jailed, .env denied).",
     input: {
       type: "object",
       properties: {
         path: { type: "string", description: "File path relative to workspace root (or absolute inside a root)." },
         offset: { type: "integer", minimum: 1, description: "1-based starting line number (optional)." },
         limit: { type: "integer", minimum: 1, description: "Maximum number of lines to return (optional)." },
-        maxBytes: { type: "integer", minimum: 1, description: "Optional byte limit (capped by server config)." },
+        maxBytes: { type: "integer", minimum: 1, description: "Optional byte cap for the returned slice." },
       },
       required: ["path"],
       additionalProperties: false,
@@ -298,19 +530,14 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
           const roots = await resolveAllowedRoots(getRoots());
           const target = await resolveJailedPath(input.path, roots, config);
           const cap = Math.min(input.maxBytes ?? config.maxFileBytes, config.maxFileBytes);
-          const text = await readBoundedTextFile(target.realPath, cap);
-          const lines = text.split(/\r?\n/);
-          const startLine = Math.max(1, input.offset ?? 1);
-          const endLine =
-            input.limit !== undefined ? Math.min(lines.length, startLine + input.limit - 1) : lines.length;
-          const sliced = lines.slice(startLine - 1, endLine).join("\n");
+          const slice = await readFileSlice(target.realPath, {
+            offset: input.offset,
+            limit: input.limit,
+            maxBytes: cap,
+          });
           return {
             path: target.relPath,
-            content: sliced,
-            totalLines: lines.length,
-            startLine,
-            endLine,
-            truncated: endLine < lines.length,
+            ...slice,
           };
         },
         catch: (error) => toolError(error instanceof Error ? error.message : String(error)),
@@ -319,12 +546,17 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
 
   const globTool = Tool.make({
     description:
-      "Find files matching a glob pattern inside the allowed workspace roots. Skips .git, node_modules, symlink escapes, and secret files.",
+      "Find files matching a glob pattern inside workspace roots with static prefix pruning. Skips heavy dirs (.git, node_modules, .terraform, target, .venv, etc.), symlink escapes, and .env secrets.",
     input: {
       type: "object",
       properties: {
         pattern: { type: "string", description: 'Glob pattern such as "**/*.ts" or "src/*.json".' },
-        cwd: { type: "string", description: "Optional subdirectory within workspace roots." },
+        path: { type: "string", description: "Optional subdirectory within workspace roots." },
+        cwd: { type: "string", description: "Alias for path (optional subdirectory within workspace roots)." },
+        includeIgnored: {
+          type: "boolean",
+          description: "If true, also traverse default skipped directories like dist/.venv/.terraform.",
+        },
         maxResults: { type: "integer", minimum: 1, description: "Maximum number of file paths to return." },
       },
       required: ["pattern"],
@@ -340,7 +572,13 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
     execute: (rawInput) =>
       Effect.tryPromise({
         try: async () => {
-          const input = (rawInput ?? {}) as { pattern: string; cwd?: string; maxResults?: number };
+          const input = (rawInput ?? {}) as {
+            pattern: string;
+            path?: string;
+            cwd?: string;
+            includeIgnored?: boolean;
+            maxResults?: number;
+          };
           if (typeof input.pattern !== "string" || input.pattern.trim() === "") {
             throw new Error("pattern must be a non-empty string.");
           }
@@ -349,18 +587,55 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
           const matches: string[] = [];
           let truncated = false;
 
-          const startTargets = input.cwd
-            ? [await resolveJailedPath(input.cwd, roots, config)]
+          const subPath = input.path ?? input.cwd;
+          const baseTargets = subPath
+            ? [await resolveJailedPath(subPath, roots, config)]
             : roots.map((root) => ({ realPath: root, root, relPath: "" }));
 
-          for (const target of startTargets) {
+          const plan = analyzeGlobPattern(input.pattern);
+
+          for (const base of baseTargets) {
+            let walkStart = base.realPath;
+
+            if (plan.prefix) {
+              const joinedPrefix = base.relPath ? `${base.relPath}/${plan.prefix}` : plan.prefix;
+              let resolvedPrefix;
+              try {
+                resolvedPrefix = await resolveJailedPath(joinedPrefix, [base.root], config);
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                if (msg.startsWith("Path not found:")) {
+                  continue;
+                }
+                throw error;
+              }
+              const prefixStat = await stat(resolvedPrefix.realPath);
+              if (prefixStat.isFile()) {
+                const subject = base.relPath
+                  ? toPosixPath(path.posix.relative(base.relPath, resolvedPrefix.relPath))
+                  : resolvedPrefix.relPath;
+                if (matchPathGlob(subject, input.pattern)) {
+                  if (matches.length >= limit) {
+                    truncated = true;
+                    break;
+                  }
+                  matches.push(resolvedPrefix.relPath);
+                }
+                continue;
+              }
+              if (!prefixStat.isDirectory()) {
+                continue;
+              }
+              walkStart = resolvedPrefix.realPath;
+            }
+
             await walkRoot(
-              target.realPath,
-              target.root,
+              walkStart,
+              base.root,
               config,
               ({ relPath }) => {
-                const matchSubject = target.relPath
-                  ? toPosixPath(path.posix.relative(target.relPath, relPath))
+                const matchSubject = base.relPath
+                  ? toPosixPath(path.posix.relative(base.relPath, relPath))
                   : relPath;
                 if (matchPathGlob(matchSubject, input.pattern)) {
                   if (matches.length >= limit) {
@@ -371,7 +646,10 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
                 }
                 return true;
               },
-              false,
+              {
+                includeIgnoredDirs: input.includeIgnored === true,
+                maxDepth: plan.maxDepth,
+              },
             );
             if (truncated) break;
           }
@@ -384,7 +662,7 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
 
   const grepTool = Tool.make({
     description:
-      "Search text files inside the allowed workspace roots with a regular expression. Skips binary files, .git, node_modules, and secret files.",
+      "Search text files inside workspace roots with a regular expression using bounded parallel reads. Skips binary files, heavy dirs (.git, node_modules, .terraform, target, etc.), and .env secrets.",
     input: {
       type: "object",
       properties: {
@@ -392,6 +670,10 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
         path: { type: "string", description: "Optional file or subdirectory to search." },
         glob: { type: "string", description: 'Optional file glob filter, e.g. "**/*.ts".' },
         caseInsensitive: { type: "boolean", description: "Case-insensitive regex match." },
+        includeIgnored: {
+          type: "boolean",
+          description: "If true, also search default skipped directories like dist/.venv/.terraform.",
+        },
         maxMatches: { type: "integer", minimum: 1, description: "Maximum number of matching lines to return." },
       },
       required: ["pattern"],
@@ -422,6 +704,7 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
             path?: string;
             glob?: string;
             caseInsensitive?: boolean;
+            includeIgnored?: boolean;
             maxMatches?: number;
           };
           if (typeof input.pattern !== "string" || input.pattern.length === 0) {
@@ -436,56 +719,109 @@ export function createFsNamespace(config: FsReadOnlyConfig, getRoots: () => read
 
           const roots = await resolveAllowedRoots(getRoots());
           const limit = Math.min(input.maxMatches ?? config.maxGrepMatches, config.maxGrepMatches);
-          const matches: Array<{ file: string; line: number; text: string }> = [];
-          let truncated = false;
-
-          const scanFile = async (realPath: string, relPath: string): Promise<boolean> => {
-            if (input.glob && !matchPathGlob(relPath, input.glob)) return true;
-            let content: string;
-            try {
-              content = await readBoundedTextFile(realPath, config.maxFileBytes);
-            } catch {
-              return true; // Skip binary or oversized files during grep
-            }
-            const lines = content.split(/\r?\n/);
-            for (let idx = 0; idx < lines.length; idx++) {
-              const lineText = lines[idx]!;
-              if (regex.test(lineText)) {
-                if (matches.length >= limit) {
-                  truncated = true;
-                  return false;
-                }
-                matches.push({ file: relPath, line: idx + 1, text: lineText });
-              }
-            }
-            return true;
-          };
+          const candidates: Array<{ realPath: string; relPath: string }> = [];
 
           if (input.path) {
             const target = await resolveJailedPath(input.path, roots, config);
             const targetStat = await stat(target.realPath);
             if (targetStat.isFile()) {
-              await scanFile(target.realPath, target.relPath);
+              if (!input.glob || matchPathGlob(target.relPath, input.glob)) {
+                candidates.push({ realPath: target.realPath, relPath: target.relPath });
+              }
             } else if (targetStat.isDirectory()) {
               await walkRoot(
                 target.realPath,
                 target.root,
                 config,
-                ({ realPath, relPath }) => scanFile(realPath, relPath),
-                false,
+                (entry) => {
+                  if (!input.glob || matchPathGlob(entry.relPath, input.glob)) {
+                    candidates.push(entry);
+                  }
+                  return true;
+                },
+                { includeIgnoredDirs: input.includeIgnored === true },
               );
             }
           } else {
+            const globPlan = input.glob ? analyzeGlobPattern(input.glob) : undefined;
             for (const root of roots) {
+              let walkStart = root;
+              if (globPlan?.prefix) {
+                try {
+                  const resolved = await resolveJailedPath(globPlan.prefix, [root], config);
+                  const st = await stat(resolved.realPath);
+                  if (st.isFile()) {
+                    if (matchPathGlob(resolved.relPath, input.glob!)) {
+                      candidates.push({ realPath: resolved.realPath, relPath: resolved.relPath });
+                    }
+                    continue;
+                  }
+                  if (!st.isDirectory()) continue;
+                  walkStart = resolved.realPath;
+                } catch {
+                  continue;
+                }
+              }
+
               await walkRoot(
-                root,
+                walkStart,
                 root,
                 config,
-                ({ realPath, relPath }) => scanFile(realPath, relPath),
-                false,
+                (entry) => {
+                  if (!input.glob || matchPathGlob(entry.relPath, input.glob)) {
+                    candidates.push(entry);
+                  }
+                  return true;
+                },
+                {
+                  includeIgnoredDirs: input.includeIgnored === true,
+                  maxDepth: globPlan?.maxDepth,
+                },
               );
-              if (truncated) break;
             }
+          }
+
+          const perFileMatches: Array<Array<{ file: string; line: number; text: string }> | undefined> = new Array(
+            candidates.length,
+          );
+          let approxTotal = 0;
+
+          await runWithConcurrency(candidates, GREP_CONCURRENCY, async (entry, idx) => {
+            if (approxTotal >= limit) return;
+            let content: string;
+            try {
+              content = await readBoundedTextFile(entry.realPath, config.maxFileBytes);
+            } catch {
+              return; // Skip binary or oversized files during grep
+            }
+            if (approxTotal >= limit) return;
+            const lines = content.split(/\r?\n/);
+            const found: Array<{ file: string; line: number; text: string }> = [];
+            for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+              const lineText = lines[lineIdx]!;
+              if (regex.test(lineText)) {
+                found.push({ file: entry.relPath, line: lineIdx + 1, text: lineText });
+                approxTotal += 1;
+                if (approxTotal >= limit) break;
+              }
+            }
+            if (found.length > 0) {
+              perFileMatches[idx] = found;
+            }
+          });
+
+          const matches: Array<{ file: string; line: number; text: string }> = [];
+          let truncated = false;
+          for (const bucket of perFileMatches) {
+            if (!bucket) continue;
+            for (const m of bucket) {
+              if (matches.length >= limit) {
+                truncated = true;
+                break;
+              }
+              matches.push(m);
+            }
+            if (truncated) break;
           }
 
           return { matches, truncated };

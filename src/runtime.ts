@@ -273,6 +273,16 @@ export class CodeModeGateway {
       }
     }
 
+    if (this.config.fs.enabled) {
+      lines.push(
+        "",
+        "## Read-only `fs` tools (ready to call directly inside `execute`)",
+        "- `tools.fs.glob({ pattern: string, path?: string, includeIgnored?: boolean, maxResults?: number }): Promise<{ files: string[], truncated: boolean }>`",
+        "- `tools.fs.grep({ pattern: string, path?: string, glob?: string, caseInsensitive?: boolean, maxMatches?: number }): Promise<{ matches: Array<{ file: string, line: number, text: string }>, truncated: boolean }>`",
+        "- `tools.fs.read({ path: string, offset?: number, limit?: number, maxBytes?: number }): Promise<{ path: string, content: string, startLine: number, endLine: number, totalLines?: number, truncated: boolean }>`",
+      );
+    }
+
     return lines.join("\n");
   }
 
