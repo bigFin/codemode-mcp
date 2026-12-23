@@ -9,7 +9,7 @@ A portable stdio MCP gateway that brings OpenCode-style programmatic tool callin
 - **Inner-call guardrails:** Client-side hooks only see the outer `execute` call. `codemode-mcp` enforces per-server allowlists/denylists, optional read-only mode, `timeoutMs`, `maxToolCalls`, and `maxOutputBytes` inside `@opencode/codemode`'s `hooks.tool.before` before any downstream MCP server is touched.
 - **Opt-in read-only workspace inspection (`--fs-readonly`):** Exposes `tools.fs.glob`, `tools.fs.grep`, and `tools.fs.read` with strict root-jail + `realpath` symlink checks and a default `.env` secret denylist (`.env.example` allowed). Never exposes writes or shell commands.
 - **Opt-in gated `fetch()` (`--fetch-allow <host>`):** Off by default. When enabled, requires explicit host allowlists, defaults to `GET`/`HEAD`, blocks private/loopback/Tailscale/metadata IPs after DNS resolution and across redirects, and caps per-run requests, timeouts, and response bytes.
-- **ACP visibility & coexistence:** Emits MCP `notifications/progress` per inner call (e.g. `[1] insights.list_devices ok 140ms`) when `_meta.progressToken` is present, returns structured inner `toolCalls` (`{ name, status, durationMs }`), and exposes zero tools when `CODEMODE_MCP_DISABLED=1`, `OPENCODE_ACP_CODEMODE_BRIDGE=1`, or a custom `--disable-if-env <VAR>` variable is set so host ACP bridges never see a duplicate `execute` tool.
+- **ACP visibility & coexistence:** Emits MCP `notifications/progress` per inner call (e.g. `[1] insights.list_devices ok 140ms`) when `_meta.progressToken` is present, returns structured inner `toolCalls` (`{ name, status, durationMs }`), and can [expose zero tools](#share-one-antigravity-config-with-opencode-and-other-acp-hosts) to avoid a duplicate `execute` tool.
 
 ## Quick start
 
@@ -38,6 +38,29 @@ Mark `execute` eager so Antigravity loads the Code Mode tool description immedia
   }
 }
 ```
+
+### Share one Antigravity config with OpenCode and other ACP hosts
+
+If standalone `agy` and ACP hosts share a `HOME` and `~/.gemini/config/mcp_config.json`, choose one of these patterns to avoid a duplicate `execute` tool:
+
+1. **Opt out in OpenCode.** Set `CODEMODE_MCP_DISABLED=1` in OpenCode's launcher or service environment (where the ACP child process inherits it). Leave it unset when running standalone `agy`. The gateway also honors `OPENCODE_ACP_CODEMODE_BRIDGE=1` when a host sets it and `--disable-if-env <VAR>` for custom opt-outs.
+2. **Opt in only for standalone `agy` (no ACP host changes).** Add the flag to the gateway's `args` in the shared config:
+
+   ```json
+   "args": ["--config", "/path/to/codemode.json", "--enable-if-env", "CODEMODE_MCP_ENABLED"]
+   ```
+
+   Then use a separate standalone wrapper, for example `agy-standalone`:
+
+   ```sh
+   #!/bin/sh
+   export CODEMODE_MCP_ENABLED=1
+   exec agy "$@"
+   ```
+
+   Keep the variable out of the shared config's `env` and out of the global environment. Launch standalone `agy` with this wrapper and leave ACP hosts using their usual launchers. Without the variable, the gateway still connects over MCP but lists zero tools.
+
+`--enable-if-env <VAR>` can be repeated; every named variable must be truthy. For both flags, unset, blank, `0`, `false`, and `no` are false after trimming whitespace and ignoring case. The built-in and custom opt-outs always win. If you omit `--enable-if-env`, the gateway remains enabled by default unless an opt-out applies.
 
 ### Reuse an existing `opencode.json` or `mcp_config.json`
 

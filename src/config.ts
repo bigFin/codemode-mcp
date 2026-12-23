@@ -28,6 +28,7 @@ export type CliOptions = {
   includeServers: string[];
   excludeServers: string[];
   disableIfEnv: string[];
+  enableIfEnv?: string[];
   help?: boolean;
   version?: boolean;
 };
@@ -433,6 +434,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case "--disable-if-env":
         opts.disableIfEnv.push(next());
         break;
+      case "--enable-if-env":
+        (opts.enableIfEnv ??= []).push(next());
+        break;
       default:
         throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -631,7 +635,13 @@ export async function loadGatewayConfig(
     fetch: fetchConfig,
     catalog: catalogConfig,
     disableIfEnv,
+    enableIfEnv: [...new Set(options.enableIfEnv)],
   };
+}
+
+function isTruthyEnvValue(raw: string | undefined): raw is string {
+  const normalized = raw?.trim().toLowerCase() ?? "";
+  return normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no";
 }
 
 export function getDisabledByEnvReason(
@@ -640,10 +650,23 @@ export function getDisabledByEnvReason(
 ): string | undefined {
   for (const name of disableIfEnv) {
     const raw = env[name];
-    if (raw === undefined) continue;
-    const normalized = raw.trim().toLowerCase();
-    if (normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no") {
+    if (isTruthyEnvValue(raw)) {
       return `Disabled by environment variable ${name}=${raw}`;
+    }
+  }
+  return undefined;
+}
+
+export function getGatewayInactiveReason(
+  config: GatewayConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const disabledReason = getDisabledByEnvReason(config.disableIfEnv, env);
+  if (disabledReason) return disabledReason;
+
+  for (const name of config.enableIfEnv ?? []) {
+    if (!isTruthyEnvValue(env[name])) {
+      return `Environment variable ${name} must be truthy to enable tools`;
     }
   }
   return undefined;

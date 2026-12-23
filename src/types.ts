@@ -68,6 +68,7 @@ export type GatewayConfig = {
   readonly fetch: FetchExtensionConfig;
   readonly catalog: CatalogConfig;
   readonly disableIfEnv: readonly string[];
+  readonly enableIfEnv?: readonly string[];
 };
 
 export type ToolCallTrace = {

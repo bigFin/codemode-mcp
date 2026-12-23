@@ -6,7 +6,7 @@ import {
   ListToolsRequestSchema,
   RootsListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { getDisabledByEnvReason } from "./config.js";
+import { getGatewayInactiveReason } from "./config.js";
 import { CodeModeGateway, type GatewayOptions } from "./runtime.js";
 import type { GatewayConfig } from "./types.js";
 
@@ -107,9 +107,9 @@ export function createMcpGatewayServer(
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const disabledReason = getDisabledByEnvReason(config.disableIfEnv, env);
-    if (disabledReason) {
-      options.onDiagnostic?.(`[codemode-mcp] ${disabledReason}; exposing 0 tools to avoid duplicate execute.`);
+    const inactiveReason = getGatewayInactiveReason(config, env);
+    if (inactiveReason) {
+      options.onDiagnostic?.(`[codemode-mcp] ${inactiveReason}; exposing 0 tools.`);
       return { tools: [] };
     }
 
@@ -135,11 +135,11 @@ export function createMcpGatewayServer(
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const disabledReason = getDisabledByEnvReason(config.disableIfEnv, env);
-    if (disabledReason) {
+    const inactiveReason = getGatewayInactiveReason(config, env);
+    if (inactiveReason) {
       return {
         isError: true,
-        content: [{ type: "text", text: `codemode-mcp is inactive: ${disabledReason}.` }],
+        content: [{ type: "text", text: `codemode-mcp is inactive: ${inactiveReason}.` }],
       };
     }
 
@@ -199,8 +199,7 @@ export async function runStdioServer(config: GatewayConfig, options: GatewayOpti
     ...options,
   });
 
-  const disabledReason = getDisabledByEnvReason(config.disableIfEnv);
-  if (!disabledReason) {
+  if (!getGatewayInactiveReason(config)) {
     await gateway.warmup();
   }
 

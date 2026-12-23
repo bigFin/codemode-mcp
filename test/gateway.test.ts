@@ -806,4 +806,85 @@ describe("Built dist/cli.js stdio MCP end-to-end", () => {
       await client.close();
     }
   });
+
+  const optInCases: Array<{
+    label: string;
+    env: Record<string, string>;
+    extraArgs?: string[];
+    inactive?: string;
+  }> = [
+    { label: "unset", env: {}, inactive: "CODEMODE_MCP_ENABLED" },
+    { label: "blank", env: { CODEMODE_MCP_ENABLED: "  " }, inactive: "CODEMODE_MCP_ENABLED" },
+    { label: "zero", env: { CODEMODE_MCP_ENABLED: "0" }, inactive: "CODEMODE_MCP_ENABLED" },
+    { label: "false", env: { CODEMODE_MCP_ENABLED: " FaLsE " }, inactive: "CODEMODE_MCP_ENABLED" },
+    { label: "no", env: { CODEMODE_MCP_ENABLED: "no" }, inactive: "CODEMODE_MCP_ENABLED" },
+    { label: "enabled", env: { CODEMODE_MCP_ENABLED: "1", CODEMODE_MCP_DISABLED: "0" } },
+    {
+      label: "default opt-out wins",
+      env: { CODEMODE_MCP_ENABLED: "1", CODEMODE_MCP_DISABLED: "1" },
+      inactive: "CODEMODE_MCP_DISABLED",
+    },
+    {
+      label: "ACP bridge opt-out wins",
+      env: { CODEMODE_MCP_ENABLED: "1", OPENCODE_ACP_CODEMODE_BRIDGE: "1" },
+      inactive: "OPENCODE_ACP_CODEMODE_BRIDGE",
+    },
+    {
+      label: "custom opt-out wins",
+      env: { CODEMODE_MCP_ENABLED: "1", MY_CUSTOM_ACP_BRIDGE: "1" },
+      inactive: "MY_CUSTOM_ACP_BRIDGE",
+    },
+    {
+      label: "second opt-in missing",
+      env: { CODEMODE_MCP_ENABLED: "1" },
+      extraArgs: ["--enable-if-env", "SECOND_OPT_IN"],
+      inactive: "SECOND_OPT_IN",
+    },
+    {
+      label: "both opt-ins set",
+      env: { CODEMODE_MCP_ENABLED: "1", SECOND_OPT_IN: "yes" },
+      extraArgs: ["--enable-if-env", "SECOND_OPT_IN"],
+    },
+  ];
+
+  test.each(optInCases)("coexistence opt-in: $label", async ({ label, env, extraArgs, inactive }) => {
+    const cfgPath = path.join(tempDir, `opt-in-${label}.json`);
+    const markerPath = path.join(tempDir, `opt-in-${label}.marker`);
+    await writeFile(cfgPath, JSON.stringify({
+      servers: {
+        mock: {
+          command: process.execPath,
+          args: ["run", MOCK_SERVER_SCRIPT],
+          env: { MOCK_SPAWN_MARKER: markerPath },
+        },
+      },
+    }));
+
+    const transport = new StdioClientTransport({
+      command: "node",
+      args: [
+        DIST_CLI, "--config", cfgPath, "--eager", "--enable-if-env", "CODEMODE_MCP_ENABLED",
+        "--disable-if-env", "MY_CUSTOM_ACP_BRIDGE", ...(extraArgs ?? []),
+      ],
+      env,
+      stderr: "pipe",
+    });
+    const client = new Client({ name: "e2e-opt-in-client", version: "0.1.0" }, { capabilities: {} });
+
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.map((tool) => tool.name)).toEqual(inactive ? [] : ["execute"]);
+
+      const result = await client.callTool({ name: "execute", arguments: { code: "return 42;" } });
+      if (inactive) {
+        expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining(inactive) }] });
+      } else {
+        expect(result).toMatchObject({ isError: false, structuredContent: { ok: true, value: 42 } });
+      }
+      expect(existsSync(markerPath)).toBe(!inactive);
+    } finally {
+      await client.close();
+    }
+  });
 });

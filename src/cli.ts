@@ -23,6 +23,7 @@ Guardrails & limits:
       --max-output-bytes <n>     Maximum retained UTF-8 output bytes (default: 262144)
       --eager                    Connect and discover all downstream MCP servers at startup
       --disable-if-env <VAR>     Expose 0 tools when env var is truthy (repeatable; defaults include CODEMODE_MCP_DISABLED, OPENCODE_ACP_CODEMODE_BRIDGE)
+      --enable-if-env <VAR>      Expose tools only if all named env vars are truthy (repeatable; opt-outs still win)
 
 Optional sandbox capabilities (all disabled by default):
       --fs-readonly              Expose read-only tools.fs.{read,glob,grep} with root jail + .env denylist
